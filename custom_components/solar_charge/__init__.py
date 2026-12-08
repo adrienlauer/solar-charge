@@ -3,7 +3,7 @@
 from copy import deepcopy
 from datetime import datetime, time, timedelta
 import logging
-from math import isfinite
+from math import ceil, isfinite
 
 import voluptuous as vol
 
@@ -28,8 +28,8 @@ ENTITIES = (
 
 def validate_settings(settings):
     """Reject inconsistent settings before registering the controller."""
-    if not settings["min_amps"] <= settings["grid_amps"] <= settings["max_amps"]:
-        raise vol.Invalid("Require min_amps <= grid_amps <= max_amps")
+    if not settings["min_amps"] <= settings["max_amps"]:
+        raise vol.Invalid("Require min_amps <= max_amps for solar charging")
     if settings["grid_start"] == settings["grid_end"]:
         raise vol.Invalid("Grid charging start and end must differ")
     return settings
@@ -40,6 +40,7 @@ CONFIG_SCHEMA = vol.Schema(
         DOMAIN: vol.All(
             vol.Schema({
                 **{vol.Required(key): cv.entity_id for key in ENTITIES},
+                vol.Optional("pause_entity"): cv.entity_id,
                 vol.Required("grid_start"): cv.time,
                 vol.Required("grid_end"): cv.time,
                 vol.Optional("export_positive", default=True): cv.boolean,
@@ -94,6 +95,11 @@ class Controller:
         self.good_since = None
         self.bad_since = None
         self.calendar_cache = None
+        self.mode = "waiting"
+        self.reason = "waiting"
+        self.action_at = None
+        self.target = None
+        self.plan = None
 
     async def load(self):
         self.data = await self.store.async_load() or {}
@@ -126,13 +132,15 @@ class Controller:
         return value
 
     async def tick(self, _now):
-        if self.running or not self.settings["enabled"]:
+        if self.running:
             return
         self.running = True
         try:
             await self.evaluate(dt_util.now())
         except (HomeAssistantError, TimeoutError, OSError):
             _LOGGER.exception("Charging evaluation failed")
+            self.decision("waiting", "command_error")
+            self.publish(dt_util.now())
         finally:
             self.running = False
 
@@ -170,6 +178,7 @@ class Controller:
         if key == "charge_switch":
             self.data["last_switch_target"] = target
         self.data["pending"][key] = [target, now.timestamp()]
+        self.record(now, key, target)
         await self.store.async_save(self.data)
         domain, service, payload = "number", "set_value", {"value": target}
         if key == "charge_switch":
@@ -196,15 +205,32 @@ class Controller:
             self.data["observed"][key] = current
         return changed
 
-    async def event_night(self, now):
-        window = charging_window(now, self.settings["grid_start"], self.settings["grid_end"])
-        if window is None:
-            return False
-        _, event_day = window
+    async def update_plan(self, now):
+        start_time = self.settings["grid_start"]
+        end_time = self.settings["grid_end"]
+        window = charging_window(now, start_time, end_time)
+        evening, event_day = window or (now.date(), now.date() + timedelta(days=1))
+        window_start = datetime.combine(evening, start_time, tzinfo=now.tzinfo)
+        window_end = datetime.combine(
+            evening if start_time < end_time else event_day, end_time, tzinfo=now.tzinfo
+        )
+        events = await self.calendar_events(now, event_day)
+        self.plan = {
+            "event_date": event_day.isoformat(),
+            "start": window_start.isoformat(),
+            "end": window_end.isoformat(),
+            "current": self.settings["grid_amps"],
+            "target_percent": 100,
+            "scheduled": bool(events) if events is not None else None,
+            "event": events[0].get("summary") if events else None,
+        }
+        return window is not None and self.plan["scheduled"]
+
+    async def calendar_events(self, now, event_day):
         if self.calendar_cache:
-            cached_day, checked_at, has_event = self.calendar_cache
+            cached_day, checked_at, events = self.calendar_cache
             if cached_day == event_day and now.timestamp() - checked_at < 60:
-                return has_event
+                return events
         start = datetime.combine(event_day, time.min, tzinfo=now.tzinfo)
         entity = self.settings["calendar"]
         try:
@@ -216,12 +242,12 @@ class Controller:
             )
             if entity not in result:
                 _LOGGER.warning("Calendar %s returned no response", entity)
-            has_event = bool(result.get(entity, {}).get("events"))
+            events = result[entity]["events"] if entity in result else None
         except (HomeAssistantError, TimeoutError, OSError):
             _LOGGER.warning("Calendar %s is unavailable", entity)
-            has_event = False
-        self.calendar_cache = (event_day, now.timestamp(), has_event)
-        return has_event
+            events = None
+        self.calendar_cache = (event_day, now.timestamp(), events)
+        return events
 
     async def stop(self, now):
         if not self.data.get("owned"):
@@ -241,25 +267,93 @@ class Controller:
         del self.data["original_limit"]
         return True
 
+    def decision(self, mode, reason, action_at=None, target=None):
+        self.mode = mode
+        self.reason = reason
+        self.action_at = action_at
+        self.target = target
+
+    def record(self, now, kind, value):
+        journal = self.data.setdefault("journal", [])
+        journal.insert(0, {"at": now.isoformat(), "kind": kind, "value": value})
+        del journal[8:]
+
+    def grid_power(self, now):
+        grid = self.number("grid_power", "W")
+        state = self.state("grid_power")
+        if grid is None or (now - state.last_reported).total_seconds() > self.settings["grid_max_age_seconds"]:
+            return None
+        return grid if self.settings["export_positive"] else -grid
+
+    def publish(self, now):
+        pending = self.data["pending"]
+        pending_key = next(iter(pending), None)
+        requested = self.data.get("requested_amps") if self.data.get("owned") else None
+        remaining = (
+            max(0, ceil((datetime.fromisoformat(self.action_at) - now).total_seconds()))
+            if self.action_at else None
+        )
+        self.hass.states.async_set(
+            "sensor.solar_charge_status", self.mode,
+            {"friendly_name": "Solar Charge status", "reason": self.reason,
+             "action_at": self.action_at, "remaining_seconds": remaining, "target_amps": self.target,
+             "requested_amps": requested, "pending_command": pending_key,
+             "plan": self.plan, "journal": list(self.data.get("journal", []))},
+        )
+        grid = self.grid_power(now)
+        vehicle = self.number("vehicle_power", "W")
+        at_home = self.value("vehicle_tracker") == "home"
+        if grid is None or vehicle is None or vehicle < 0 or not at_home:
+            solar = imported = None
+        else:
+            imported = min(vehicle, max(0, -grid))
+            solar = vehicle - imported
+        for key, name, value in (
+            ("solar_power", "Estimated solar charging power", solar),
+            ("grid_power", "Estimated grid charging power", imported),
+        ):
+            self.hass.states.async_set(
+                f"sensor.solar_charge_{key}", round(value / 1000, 3) if value is not None else "unavailable",
+                {"friendly_name": name, "device_class": "power", "unit_of_measurement": "kW"},
+            )
+        self.hass.states.async_set(
+            "sensor.solar_charge_requested_current", requested if requested is not None else "unavailable",
+            {"friendly_name": "Solar Charge requested current", "unit_of_measurement": "A"},
+        )
+
     async def evaluate(self, now):
         before = deepcopy(self.data)
         try:
-            await self.control(now)
+            night = await self.update_plan(now)
+            await self.control(now, night)
+            if self.data.get("last_mode") != self.mode:
+                self.record(now, "mode", self.mode)
+                self.data["last_mode"] = self.mode
         finally:
+            self.publish(now)
             if self.data != before:
                 await self.store.async_save(self.data)
 
-    async def control(self, now):
+    async def control(self, now, night):
         timestamp = now.timestamp()
+        paused = not self.settings["enabled"] or (
+            "pause_entity" in self.settings and self.value("pause_entity") != "off"
+        )
+        self.decision("waiting", "waiting")
         plugged = self.value("plugged_in")
         home = self.value("vehicle_tracker") == "home"
         if plugged == "off":
+            self.decision("paused" if paused else "waiting", "paused" if paused else "unplugged")
             self.data.update(manual=False, owned=False, night_mode=False, observed={}, pending={})
             self.good_since = self.bad_since = None
             if home:
                 await self.restore_limit(now)
             return
         if not home or plugged != "on":
+            location = self.value("vehicle_tracker")
+            away = location not in (None, "unknown", "unavailable", "home")
+            self.decision("paused" if paused else "waiting",
+                          "paused" if paused else "away" if away else "telemetry")
             self.good_since = self.bad_since = None
             return
 
@@ -269,6 +363,7 @@ class Controller:
         battery = self.number("battery_level")
         if switch not in ("on", "off") or any(value is None for value in (amps, limit, battery)):
             self.good_since = self.bad_since = None
+            self.decision("waiting", "telemetry")
             await self.stop(now)
             return
         snapshot = {"charge_switch": switch, "charge_current": amps, "charge_limit": limit}
@@ -281,6 +376,7 @@ class Controller:
         if self.data.get("manual"):
             self.good_since = self.bad_since = None
             if battery < limit or switch == "on":
+                self.decision("manual", "manual")
                 return
             self.data["manual"] = False
             if not await self.restore_limit(now):
@@ -288,16 +384,24 @@ class Controller:
 
         pending_switch = self.data["pending"].get("charge_switch")
         if pending_switch and pending_switch[0] == "off":
+            self.decision("paused" if paused else "waiting", "stopping")
             return
 
-        night = await self.event_night(now)
+        if paused:
+            self.decision("paused", "paused")
+            self.good_since = self.bad_since = None
+            if await self.stop(now) and await self.restore_limit(now):
+                self.data["night_mode"] = False
+            return
         if (self.data.get("night_mode") or "original_limit" in self.data) and (
             not night or battery >= 100
         ):
+            self.decision("waiting", "top_up_finished")
             if await self.stop(now) and await self.restore_limit(now):
                 self.data["night_mode"] = False
             return
         if night and battery < 100:
+            self.decision("grid", "top_up", target=self.settings["grid_amps"])
             self.data["night_mode"] = True
             self.good_since = self.bad_since = None
             if limit != 100:
@@ -305,26 +409,23 @@ class Controller:
                 await self.command("charge_limit", 100, now)
                 return
             if self.data.get("owned") and switch == "on":
-                await self.command("charge_current", self.settings["grid_amps"], now)
+                await self.set_current(self.settings["grid_amps"], now)
                 return
             await self.start(self.settings["grid_amps"], now)
             return
 
         if battery >= limit or night:
+            self.decision("waiting", "limit_reached")
             await self.stop(now)
             return
 
-        grid = self.number("grid_power", "W")
-        state = self.state("grid_power")
-        if grid is not None and (now - state.last_reported).total_seconds() > self.settings["grid_max_age_seconds"]:
-            grid = None
+        grid = self.grid_power(now)
         vehicle = self.number("vehicle_power", "W") if switch == "on" else 0
         if grid is None or vehicle is None or vehicle < 0:
+            self.decision("waiting", "telemetry")
             self.good_since = None
             await self.stop(now)
             return
-        if not self.settings["export_positive"]:
-            grid = -grid
         target = solar_current(grid, vehicle, self.settings["watts_per_amp"],
                                self.settings["reserve_w"], self.settings["max_amps"])
         enough = target >= self.settings["min_amps"]
@@ -332,26 +433,48 @@ class Controller:
             if not enough or grid < -self.settings["import_tolerance_w"]:
                 if self.bad_since is None:
                     self.bad_since = timestamp
-                if timestamp - self.bad_since >= self.settings["stop_delay_seconds"]:
+                stop_at = self.bad_since + self.settings["stop_delay_seconds"]
+                self.decision("solar", "stopping", self.iso_time(stop_at))
+                if timestamp >= stop_at:
                     await self.stop(now)
                 return
             self.bad_since = None
-            await self.command("charge_current", target, now)
+            next_write = self.data.get("last_attempt", {}).get("charge_current", 0) + max(
+                self.settings["current_interval_seconds"], self.settings["feedback_timeout_seconds"]
+            )
+            self.decision("solar", "adjusting" if amps != target else "solar",
+                          self.iso_time(next_write) if amps != target and next_write > timestamp else None,
+                          target)
+            await self.set_current(target, now)
             return
 
         self.bad_since = None
         if not enough or grid < self.settings["start_surplus_w"]:
+            self.decision("waiting", "surplus")
             self.good_since = None
             if self.data.get("owned"):
                 await self.stop(now)
             return
         if self.good_since is None:
             self.good_since = timestamp
-        if (timestamp - self.good_since >= self.settings["start_delay_seconds"]
-                and timestamp >= self.data.get("restart_after", 0)):
+        start_at = max(
+            self.good_since + self.settings["start_delay_seconds"], self.data.get("restart_after", 0)
+        )
+        self.decision("waiting", "starting", self.iso_time(start_at), target)
+        if timestamp >= start_at:
             await self.start(target, now)
 
+    def iso_time(self, timestamp):
+        return dt_util.as_local(datetime.fromtimestamp(timestamp, dt_util.UTC)).isoformat()
+
+    async def set_current(self, amps, now):
+        confirmed = await self.command("charge_current", amps, now)
+        pending = self.data["pending"].get("charge_current")
+        if confirmed or (pending and pending[0] == amps):
+            self.data["requested_amps"] = amps
+        return confirmed
+
     async def start(self, amps, now):
-        if await self.command("charge_current", amps, now):
+        if await self.set_current(amps, now):
             self.data["owned"] = True
             await self.command("charge_switch", "on", now)

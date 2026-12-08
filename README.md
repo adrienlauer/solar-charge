@@ -56,7 +56,7 @@ All entity IDs and both window times are required. The other keys show the defau
 | `vehicle_power` | Use the car's measured charging draw in W or kW. Tesla Fleet's Charger Power entity is one option. A dedicated charger meter can improve resolution and response time. |
 | `plugged_in`, `vehicle_tracker` | Supply an on/off sensor for the physical cable connection and a tracker that reports `home` at the charging location. If Tesla Fleet exposes a Charge cable sensor instead of a binary sensor, create a Home Assistant template binary sensor using the connected and disconnected states observed on your car. Make it unavailable when the source is unknown or unavailable. |
 | `charge_switch`, `charge_current`, `charge_limit`, `battery_level` | Supply the vehicle's charge switch, requested current in amps, charge limit in percent, and battery level in percent. |
-| `watts_per_amp`, `min_amps`, `max_amps`, `grid_amps` | At 230 V on one phase, use about 230 W/A. For balanced three-phase charging at 230 V phase-to-neutral, use about 690 W/A. Set the current bounds to match the car, EVSE, and circuit. |
+| `watts_per_amp`, `min_amps`, `max_amps`, `grid_amps` | At 230 V on one phase, use about 230 W/A. For balanced three-phase charging at 230 V phase-to-neutral, use about 690 W/A. Set `min_amps` and `max_amps` for solar charging. Set `grid_amps` independently for calendar top-ups. Keep both modes within the limits of the car, EVSE, and circuit. |
 | `start_surplus_w`, `reserve_w`, `import_tolerance_w` | Set the start threshold, the power left unused in the setpoint calculation, and the import tolerated before the stop timer runs. |
 | `start_delay_seconds`, `stop_delay_seconds`, `restart_delay_seconds`, `current_interval_seconds` | Tune how long surplus and deficit must persist, the pause after a stop, and the interval between current writes. |
 | `calendar`, `grid_start`, `grid_end` | Select a calendar that supports Home Assistant's `calendar.get_events` and set your actual off-peak hours in Home Assistant's local time zone. Matching calendar results are cached for up to one minute. |
@@ -67,6 +67,14 @@ All entity IDs and both window times are required. The other keys show the defau
 Plug in at home and leave your usual Tesla charge limit set. Watch the grid and vehicle sensors through a sunny period to confirm the readings and tune the thresholds. For a full battery the next day, add an event to the configured calendar. Use a dedicated calendar if only certain events require the car.
 
 Vehicle commands depend on Home Assistant receiving Tesla state updates and on the vehicle accepting commands. An unavailable or stale grid reading triggers a stop request for a managed solar session when vehicle controls are available. Solar Charge issues no explicit vehicle wake or refresh calls. To disable it while a session is active, stop the car and restore your normal charge limit first, then set `enabled: false` and restart Home Assistant.
+
+## Home Assistant dashboards
+
+Use `sensor.solar_charge_status` for the controller mode, reason, countdown, pending command, planned top-up, and recent decisions and command requests. Home Assistant can record `sensor.solar_charge_requested_current` and the estimated charging split in `sensor.solar_charge_solar_power` and `sensor.solar_charge_grid_power` for charts.
+
+The charging-power estimates are available at home during manual and automatic charging. The estimate allocates on-site generation to the home first, then to the car. It caps the car's grid share at its measured draw. A discharging home battery can contribute to the share labeled solar.
+
+Set optional `pause_entity` to an on/off helper whose on state pauses automatic control. Pausing ends a managed charging session and restores a temporary charge limit when the vehicle confirms the commands. Manual charging remains under your control.
 
 ## Fleet API usage
 
