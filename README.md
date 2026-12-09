@@ -78,6 +78,8 @@ The charging-power estimates are available at home during manual and automatic c
 
 Set optional `pause_entity` to an on/off helper whose on state pauses automatic control. Pausing ends a managed charging session and restores a temporary charge limit when the vehicle confirms the commands. Manual charging remains under your control.
 
+Set optional `refresh_before_start: true` when you manage vehicle polling separately. The controller refreshes the charge switch before a qualified automatic start, requires telemetry from that refresh, and waits ten minutes before retrying an unsuccessful refresh. Configure cable and home status entities that remain useful between Fleet updates.
+
 ## Fleet API usage
 
 Solar Charge uses Home Assistant entities and services. It skips writes for values already confirmed by the vehicle, backs off between attempts, and persists the current-write timer and its monthly service-call counter. It reserves the last two calls in its monthly allowance for stop and limit restoration. The counter resets on the first day of each UTC month.

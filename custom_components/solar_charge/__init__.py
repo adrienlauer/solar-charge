@@ -20,6 +20,7 @@ from .policy import charging_window, solar_current
 
 DOMAIN = "solar_charge"
 MANUAL_RESUME_TIMEOUT = 120
+START_REFRESH_RETRY = 600
 _LOGGER = logging.getLogger(__name__)
 
 ENTITIES = (
@@ -43,6 +44,7 @@ CONFIG_SCHEMA = vol.Schema(
             vol.Schema({
                 **{vol.Required(key): cv.entity_id for key in ENTITIES},
                 vol.Optional("pause_entity"): cv.entity_id,
+                vol.Optional("refresh_before_start", default=False): cv.boolean,
                 vol.Required("grid_start"): cv.time,
                 vol.Required("grid_end"): cv.time,
                 vol.Optional("export_positive", default=True): cv.boolean,
@@ -104,6 +106,7 @@ class Controller:
         self.data = {}
         self.running = False
         self.manual_request = None
+        self.start_refresh_ready = False
         self.good_since = None
         self.bad_since = None
         self.calendar_cache = None
@@ -358,6 +361,7 @@ class Controller:
         plugged = self.value("plugged_in")
         home = self.value("vehicle_tracker") == "home"
         if plugged == "off":
+            self.start_refresh_ready = False
             self.decision("paused" if paused else "waiting", "paused" if paused else "unplugged")
             self.data.update(manual=False, owned=False, night_mode=False, observed={}, pending={})
             self.clear_manual_request()
@@ -369,11 +373,15 @@ class Controller:
             await self.resume_automatic(now, home)
             return
         if not home or plugged != "on":
+            self.start_refresh_ready = False
             location = self.value("vehicle_tracker")
             away = location not in (None, "unknown", "unavailable", "home")
             self.decision("paused" if paused else "waiting",
                           "paused" if paused else "away" if away else "telemetry")
             self.good_since = self.bad_since = None
+            return
+
+        if self.settings["refresh_before_start"] and not await self.prepare_start(now, night, paused):
             return
 
         switch = self.value("charge_switch")
@@ -486,6 +494,63 @@ class Controller:
         if timestamp >= start_at:
             await self.start(target, now)
 
+    async def prepare_start(self, now, night, paused):
+        """Refresh vehicle telemetry once when automatic charging becomes eligible."""
+        if (paused or self.data.get("owned") or self.data.get("manual")
+                or "manual_request" in self.data or self.value("charge_switch") == "on"):
+            self.start_refresh_ready = False
+            return True
+
+        timestamp = now.timestamp()
+        grid = self.grid_power(now)
+        minimum_surplus = max(
+            self.settings["start_surplus_w"],
+            self.settings["min_amps"] * self.settings["watts_per_amp"] + self.settings["reserve_w"],
+        )
+        if not night and (grid is None or grid < minimum_surplus):
+            self.start_refresh_ready = False
+            self.good_since = None
+            return True
+
+        if not night:
+            if self.good_since is None:
+                self.good_since = timestamp
+            start_at = max(
+                self.good_since + self.settings["start_delay_seconds"],
+                self.data.get("restart_after", 0),
+            )
+            if timestamp < start_at:
+                self.decision("waiting", "starting", self.iso_time(start_at))
+                return False
+
+        previous = self.data.get("last_start_refresh", 0)
+        if self.start_refresh_ready and timestamp - previous < START_REFRESH_RETRY:
+            return True
+        self.decision("waiting", "refreshing")
+        if timestamp - previous < START_REFRESH_RETRY:
+            return False
+        self.data["last_start_refresh"] = timestamp
+        await self.store.async_save(self.data)
+        if not await self.refresh_charge_switch():
+            return False
+        state = self.state("charge_switch")
+        self.start_refresh_ready = bool(
+            state and state.state in ("on", "off") and state.last_reported >= now
+        )
+        return self.start_refresh_ready
+
+    async def refresh_charge_switch(self):
+        try:
+            async with timeout(20):
+                await self.hass.services.async_call(
+                    "homeassistant", "update_entity",
+                    {"entity_id": self.settings["charge_switch"]}, blocking=True,
+                )
+        except (HomeAssistantError, TimeoutError, OSError):
+            _LOGGER.warning("Unable to refresh the vehicle charge switch")
+            return False
+        return True
+
     def clear_manual_request(self):
         for key in ("manual_request", "manual_resume_deadline", "manual_resume_refreshed"):
             self.data.pop(key, None)
@@ -498,6 +563,7 @@ class Controller:
             return
         self.clear_manual_request()
         self.data["manual_request"] = enabled
+        self.start_refresh_ready = False
         if not enabled:
             self.data["manual_resume_deadline"] = now.timestamp() + MANUAL_RESUME_TIMEOUT
 
@@ -534,14 +600,7 @@ class Controller:
             await self.command("charge_switch", "off", now, cleanup=True)
         if not self.data.get("manual_resume_refreshed"):
             self.data["manual_resume_refreshed"] = True
-            try:
-                async with timeout(20):
-                    await self.hass.services.async_call(
-                        "homeassistant", "update_entity",
-                        {"entity_id": self.settings["charge_switch"]}, blocking=True,
-                    )
-            except (HomeAssistantError, TimeoutError, OSError):
-                _LOGGER.warning("Unable to refresh the vehicle charge switch during manual handoff")
+            await self.refresh_charge_switch()
 
     def iso_time(self, timestamp):
         return dt_util.as_local(datetime.fromtimestamp(timestamp, dt_util.UTC)).isoformat()
