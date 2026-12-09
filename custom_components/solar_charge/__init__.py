@@ -1,5 +1,6 @@
 """Manage Tesla charging from Home Assistant entities."""
 
+from asyncio import timeout
 from copy import deepcopy
 from datetime import datetime, time, timedelta
 import logging
@@ -18,6 +19,7 @@ from homeassistant.util import dt as dt_util
 from .policy import charging_window, solar_current
 
 DOMAIN = "solar_charge"
+MANUAL_RESUME_TIMEOUT = 120
 _LOGGER = logging.getLogger(__name__)
 
 ENTITIES = (
@@ -336,8 +338,7 @@ class Controller:
         before = deepcopy(self.data)
         try:
             if self.manual_request is not None:
-                self.data["manual_request"] = self.manual_request
-                self.manual_request = None
+                self.accept_manual_request(now)
             night = await self.update_plan(now)
             await self.control(now, night)
             if self.data.get("last_mode") != self.mode:
@@ -359,10 +360,13 @@ class Controller:
         if plugged == "off":
             self.decision("paused" if paused else "waiting", "paused" if paused else "unplugged")
             self.data.update(manual=False, owned=False, night_mode=False, observed={}, pending={})
-            self.data.pop("manual_request", None)
+            self.clear_manual_request()
             self.good_since = self.bad_since = None
             if home:
                 await self.restore_limit(now)
+            return
+        if self.data.get("manual_request") is False:
+            await self.resume_automatic(now, home)
             return
         if not home or plugged != "on":
             location = self.value("vehicle_tracker")
@@ -482,21 +486,62 @@ class Controller:
         if timestamp >= start_at:
             await self.start(target, now)
 
-    async def apply_manual_request(self, now):
-        """Keep automatic control suspended until the requested handoff is confirmed."""
-        enabled = self.data["manual_request"]
-        self.good_since = self.bad_since = None
-        self.decision("manual", "manual" if enabled else "resuming")
-        self.data.update(manual=True, owned=False, night_mode=False)
-        if not await self.command("charge_switch", "on" if enabled else "off", now,
-                                  cleanup=not enabled):
+    def clear_manual_request(self):
+        for key in ("manual_request", "manual_resume_deadline", "manual_resume_refreshed"):
+            self.data.pop(key, None)
+
+    def accept_manual_request(self, now):
+        enabled = self.manual_request
+        self.manual_request = None
+        deadline = self.data.get("manual_resume_deadline", 0)
+        if not enabled and self.data.get("manual_request") is False and now.timestamp() < deadline:
             return
+        self.clear_manual_request()
+        self.data["manual_request"] = enabled
         if not enabled:
-            if not await self.restore_limit(now):
+            self.data["manual_resume_deadline"] = now.timestamp() + MANUAL_RESUME_TIMEOUT
+
+    async def apply_manual_request(self, now):
+        self.good_since = self.bad_since = None
+        self.decision("manual", "manual")
+        self.data.update(manual=True, owned=False, night_mode=False)
+        if await self.command("charge_switch", "on", now):
+            self.clear_manual_request()
+
+    async def resume_automatic(self, now, home):
+        """Confirm the manual stop before allowing any automatic charging."""
+        self.good_since = self.bad_since = None
+        self.data.update(manual=True, owned=False, night_mode=False)
+        deadline = self.data.setdefault("manual_resume_deadline", now.timestamp() + MANUAL_RESUME_TIMEOUT)
+        if now.timestamp() >= deadline:
+            self.decision("manual", "resume_retry")
+            return
+
+        self.decision("manual", "resuming", self.iso_time(deadline))
+        switch = self.value("charge_switch")
+        if switch in ("on", "off"):
+            self.observe({"charge_switch": switch}, now)
+        pending = self.data["pending"].get("charge_switch")
+        if switch == "off" and (not pending or pending[0] == "off"):
+            if home and not await self.restore_limit(now):
                 return
             self.data.update(manual=False, restart_after=now.timestamp())
+            self.clear_manual_request()
             self.decision("waiting", "surplus")
-        del self.data["manual_request"]
+            return
+
+        if home and switch == "on" and not pending:
+            await self.command("charge_switch", "off", now, cleanup=True)
+        if not self.data.get("manual_resume_refreshed"):
+            self.data["manual_resume_refreshed"] = True
+            try:
+                async with timeout(20):
+                    await self.hass.services.async_call(
+                        "homeassistant", "update_entity",
+                        {"entity_id": self.settings["charge_switch"]}, blocking=True,
+                    )
+            except (HomeAssistantError, TimeoutError, OSError):
+                _LOGGER.warning("Unable to refresh the vehicle charge switch during manual handoff")
 
     def iso_time(self, timestamp):
         return dt_util.as_local(datetime.fromtimestamp(timestamp, dt_util.UTC)).isoformat()

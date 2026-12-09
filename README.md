@@ -66,11 +66,11 @@ All entity IDs and both window times are required. The other keys show the defau
 
 Plug in at home and leave your usual Tesla charge limit set. Watch the grid and vehicle sensors through a sunny period to confirm the readings and tune the thresholds. For a full battery the next day, add an event to the configured calendar. Use a dedicated calendar if only certain events require the car.
 
-Vehicle commands depend on Home Assistant receiving Tesla state updates and on the vehicle accepting commands. An unavailable or stale grid reading triggers a stop request for a managed solar session when vehicle controls are available. Solar Charge issues no explicit vehicle wake or refresh calls. To disable it while a session is active, stop the car and restore your normal charge limit first, then set `enabled: false` and restart Home Assistant.
+Vehicle commands depend on Home Assistant receiving Tesla state updates and on the vehicle accepting commands. An unavailable or stale grid reading triggers a stop request for a managed solar session when vehicle controls are available. Solar Charge issues no explicit wake calls. When you request a return to automatic charging and the stop is unconfirmed, it refreshes the charge switch once per attempt. After two minutes, the controller keeps automatic charging suspended and exposes a retry state. To disable it while a session is active, stop the car and restore your normal charge limit first, then set `enabled: false` and restart Home Assistant.
 
 ## Home Assistant dashboards
 
-Call `solar_charge.set_manual_charge` with `enabled: true` to take over and start charging, or `enabled: false` to stop and return to automatic control. The controller waits for the charge switch to report off before starting a fresh solar surplus delay. The `manual_control` status attribute stays on while a manual handoff is pending.
+Call `solar_charge.set_manual_charge` with `enabled: true` to take over and start charging, or `enabled: false` to stop and return to automatic control. The controller waits for the charge switch to report off before starting a fresh solar surplus delay. The `manual_control` status attribute stays on while a manual handoff is pending. The controller publishes `resuming` while it waits and `resume_retry` after two minutes. To retry, call the same action with `enabled: false`.
 
 Use `sensor.solar_charge_status` for the controller mode, reason, countdown, pending command, planned top-up, and recent decisions and command requests. Home Assistant can record `sensor.solar_charge_requested_current` and the estimated charging split in `sensor.solar_charge_solar_power` and `sensor.solar_charge_grid_power` for charts.
 
