@@ -72,6 +72,15 @@ async def async_setup(hass, config):
     controller = Controller(hass, config[DOMAIN])
     await controller.load()
 
+    async def set_manual_charge(call):
+        controller.manual_request = call.data["enabled"]
+        await controller.tick(dt_util.utcnow())
+
+    hass.services.async_register(
+        DOMAIN, "set_manual_charge", set_manual_charge,
+        schema=vol.Schema({vol.Required("enabled"): cv.boolean}),
+    )
+
     async def start(_event=None):
         async_track_time_interval(hass, controller.tick, timedelta(seconds=15))
         await controller.tick(dt_util.utcnow())
@@ -92,6 +101,7 @@ class Controller:
         self.store = Store(hass, 1, DOMAIN)
         self.data = {}
         self.running = False
+        self.manual_request = None
         self.good_since = None
         self.bad_since = None
         self.calendar_cache = None
@@ -298,6 +308,7 @@ class Controller:
             {"friendly_name": "Solar Charge status", "reason": self.reason,
              "action_at": self.action_at, "remaining_seconds": remaining, "target_amps": self.target,
              "requested_amps": requested, "pending_command": pending_key,
+             "manual_control": bool(self.data.get("manual") or "manual_request" in self.data),
              "plan": self.plan, "journal": list(self.data.get("journal", []))},
         )
         grid = self.grid_power(now)
@@ -324,6 +335,9 @@ class Controller:
     async def evaluate(self, now):
         before = deepcopy(self.data)
         try:
+            if self.manual_request is not None:
+                self.data["manual_request"] = self.manual_request
+                self.manual_request = None
             night = await self.update_plan(now)
             await self.control(now, night)
             if self.data.get("last_mode") != self.mode:
@@ -345,6 +359,7 @@ class Controller:
         if plugged == "off":
             self.decision("paused" if paused else "waiting", "paused" if paused else "unplugged")
             self.data.update(manual=False, owned=False, night_mode=False, observed={}, pending={})
+            self.data.pop("manual_request", None)
             self.good_since = self.bad_since = None
             if home:
                 await self.restore_limit(now)
@@ -373,6 +388,9 @@ class Controller:
             if limit != 100 and "charge_limit" not in self.data["pending"]:
                 self.data.pop("original_limit", None)
             self.data.update(manual=True, owned=False, night_mode=False)
+        if "manual_request" in self.data:
+            await self.apply_manual_request(now)
+            return
         if self.data.get("manual"):
             self.good_since = self.bad_since = None
             if battery < limit or switch == "on":
@@ -463,6 +481,22 @@ class Controller:
         self.decision("waiting", "starting", self.iso_time(start_at), target)
         if timestamp >= start_at:
             await self.start(target, now)
+
+    async def apply_manual_request(self, now):
+        """Keep automatic control suspended until the requested handoff is confirmed."""
+        enabled = self.data["manual_request"]
+        self.good_since = self.bad_since = None
+        self.decision("manual", "manual" if enabled else "resuming")
+        self.data.update(manual=True, owned=False, night_mode=False)
+        if not await self.command("charge_switch", "on" if enabled else "off", now,
+                                  cleanup=not enabled):
+            return
+        if not enabled:
+            if not await self.restore_limit(now):
+                return
+            self.data.update(manual=False, restart_after=now.timestamp())
+            self.decision("waiting", "surplus")
+        del self.data["manual_request"]
 
     def iso_time(self, timestamp):
         return dt_util.as_local(datetime.fromtimestamp(timestamp, dt_util.UTC)).isoformat()

@@ -70,6 +70,8 @@ Vehicle commands depend on Home Assistant receiving Tesla state updates and on t
 
 ## Home Assistant dashboards
 
+Call `solar_charge.set_manual_charge` with `enabled: true` to take over and start charging, or `enabled: false` to stop and return to automatic control. The controller waits for the charge switch to report off before starting a fresh solar surplus delay. The `manual_control` status attribute stays on while a manual handoff is pending.
+
 Use `sensor.solar_charge_status` for the controller mode, reason, countdown, pending command, planned top-up, and recent decisions and command requests. Home Assistant can record `sensor.solar_charge_requested_current` and the estimated charging split in `sensor.solar_charge_solar_power` and `sensor.solar_charge_grid_power` for charts.
 
 The charging-power estimates are available at home during manual and automatic charging. The estimate allocates on-site generation to the home first, then to the car. It caps the car's grid share at its measured draw. A discharging home battery can contribute to the share labeled solar.
