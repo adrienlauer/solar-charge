@@ -74,7 +74,7 @@ Call `solar_charge.set_manual_charge` with `enabled: true` to take over and star
 
 Use `sensor.solar_charge_status` for the controller mode, reason, countdown, pending command, planned top-up, and recent decisions and command requests. Home Assistant can record `sensor.solar_charge_requested_current` and the estimated charging split in `sensor.solar_charge_solar_power` and `sensor.solar_charge_grid_power` for charts.
 
-The charging-power estimates are available at home during manual and automatic charging. The estimate allocates on-site generation to the home first, then to the car. It caps the car's grid share at its measured draw. A discharging home battery can contribute to the share labeled solar.
+The charging-power estimates are available at home during manual and automatic charging when the charge switch is on. Set optional `charging_status` to a sensor that reports `charging` or a binary sensor that is on only while charging. When supplied, both entities must confirm charging before the split is published. The estimate allocates on-site generation to the home first, then to the car. It caps the car's grid share at its measured draw. A discharging home battery can contribute to the share labeled solar.
 
 Set optional `pause_entity` to an on/off helper whose on state pauses automatic control. Pausing ends a managed charging session and restores a temporary charge limit when the vehicle confirms the commands. Manual charging remains under your control.
 

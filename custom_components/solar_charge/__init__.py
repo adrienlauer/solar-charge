@@ -44,6 +44,7 @@ CONFIG_SCHEMA = vol.Schema(
             vol.Schema({
                 **{vol.Required(key): cv.entity_id for key in ENTITIES},
                 vol.Optional("pause_entity"): cv.entity_id,
+                vol.Optional("charging_status"): cv.entity_id,
                 vol.Optional("refresh_before_start", default=False): cv.boolean,
                 vol.Required("grid_start"): cv.time,
                 vol.Required("grid_end"): cv.time,
@@ -319,7 +320,11 @@ class Controller:
         grid = self.grid_power(now)
         vehicle = self.number("vehicle_power", "W")
         at_home = self.value("vehicle_tracker") == "home"
-        if grid is None or vehicle is None or vehicle < 0 or not at_home:
+        active = self.value("charge_switch") == "on"
+        if "charging_status" in self.settings:
+            status = self.value("charging_status")
+            active = active and status is not None and status.casefold() in ("charging", "on")
+        if not active or grid is None or vehicle is None or vehicle < 0 or not at_home:
             solar = imported = None
         else:
             imported = min(vehicle, max(0, -grid))
