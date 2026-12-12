@@ -309,14 +309,6 @@ class Controller:
             max(0, ceil((datetime.fromisoformat(self.action_at) - now).total_seconds()))
             if self.action_at else None
         )
-        self.hass.states.async_set(
-            "sensor.solar_charge_status", self.mode,
-            {"friendly_name": "Solar Charge status", "reason": self.reason,
-             "action_at": self.action_at, "remaining_seconds": remaining, "target_amps": self.target,
-             "requested_amps": requested, "pending_command": pending_key,
-             "manual_control": bool(self.data.get("manual") or "manual_request" in self.data),
-             "plan": self.plan, "journal": list(self.data.get("journal", []))},
-        )
         grid = self.grid_power(now)
         vehicle = self.number("vehicle_power", "W")
         at_home = self.value("vehicle_tracker") == "home"
@@ -329,6 +321,21 @@ class Controller:
         else:
             imported = min(vehicle, max(0, -grid))
             solar = vehicle - imported
+        recoverable = next_adjustment = None
+        if solar is not None and vehicle > 0 and self.mode == "solar" and self.data.get("owned"):
+            recoverable = round(vehicle / 1000, 3)
+            earliest = self.next_current_write()
+            if earliest > now.timestamp():
+                next_adjustment = self.iso_time(earliest)
+        self.hass.states.async_set(
+            "sensor.solar_charge_status", self.mode,
+            {"friendly_name": "Solar Charge status", "reason": self.reason,
+             "action_at": self.action_at, "remaining_seconds": remaining, "target_amps": self.target,
+             "requested_amps": requested, "pending_command": pending_key,
+             "manual_control": bool(self.data.get("manual") or "manual_request" in self.data),
+             "recoverable_power_kw": recoverable, "next_adjustment_at": next_adjustment,
+             "plan": self.plan, "journal": list(self.data.get("journal", []))},
+        )
         for key, name, value in (
             ("solar_power", "Estimated solar charging power", solar),
             ("grid_power", "Estimated grid charging power", imported),
@@ -474,9 +481,7 @@ class Controller:
                     await self.stop(now)
                 return
             self.bad_since = None
-            next_write = self.data.get("last_attempt", {}).get("charge_current", 0) + max(
-                self.settings["current_interval_seconds"], self.settings["feedback_timeout_seconds"]
-            )
+            next_write = self.next_current_write()
             self.decision("solar", "adjusting" if amps != target else "solar",
                           self.iso_time(next_write) if amps != target and next_write > timestamp else None,
                           target)
@@ -606,6 +611,11 @@ class Controller:
         if not self.data.get("manual_resume_refreshed"):
             self.data["manual_resume_refreshed"] = True
             await self.refresh_charge_switch()
+
+    def next_current_write(self):
+        return self.data.get("last_attempt", {}).get("charge_current", 0) + max(
+            self.settings["current_interval_seconds"], self.settings["feedback_timeout_seconds"]
+        )
 
     def iso_time(self, timestamp):
         return dt_util.as_local(datetime.fromtimestamp(timestamp, dt_util.UTC)).isoformat()
