@@ -12,7 +12,7 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import Context
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -35,6 +35,9 @@ def validate_settings(settings):
         raise vol.Invalid("Require min_amps <= max_amps for solar charging")
     if settings["grid_start"] == settings["grid_end"]:
         raise vol.Invalid("Grid charging start and end must differ")
+    guard = settings.get("unrequested_charge_guard")
+    if guard and guard["start"] == guard["end"]:
+        raise vol.Invalid("Charge guard start and end must differ")
     return settings
 
 
@@ -43,6 +46,11 @@ CONFIG_SCHEMA = vol.Schema(
         DOMAIN: vol.All(
             vol.Schema({
                 **{vol.Required(key): cv.entity_id for key in ENTITIES},
+                vol.Optional("unrequested_charge_guard"): vol.Schema({
+                    vol.Required("charging_entity"): cv.entity_id,
+                    vol.Required("start"): cv.time,
+                    vol.Required("end"): cv.time,
+                }),
                 vol.Optional("pause_entity"): cv.entity_id,
                 vol.Optional("charging_status"): cv.entity_id,
                 vol.Optional("refresh_before_start", default=False): cv.boolean,
@@ -87,6 +95,11 @@ async def async_setup(hass, config):
     )
 
     async def start(_event=None):
+        guard = controller.settings.get("unrequested_charge_guard")
+        if guard:
+            async_track_state_change_event(
+                hass, [guard["charging_entity"]], controller.observe_charge_start
+            )
         async_track_time_interval(hass, controller.tick, timedelta(seconds=15))
         await controller.tick(dt_util.utcnow())
 
@@ -107,6 +120,8 @@ class Controller:
         self.data = {}
         self.running = False
         self.manual_request = None
+        self.guarded_start = None
+        self.guard_refreshed = False
         self.start_refresh_ready = False
         self.good_since = None
         self.bad_since = None
@@ -159,6 +174,57 @@ class Controller:
             self.publish(dt_util.now())
         finally:
             self.running = False
+
+    async def observe_charge_start(self, event):
+        """React only to a confirmed transition from idle to charging."""
+        previous = event.data["old_state"]
+        current = event.data["new_state"]
+        if current is None or current.state != "on":
+            self.guarded_start = None
+            if previous and previous.state == "on":
+                self.data.pop("dashboard_start_at", None)
+            return
+        if previous is None or previous.state != "off":
+            return
+
+        started = dt_util.as_local(current.last_changed)
+        guard = self.settings["unrequested_charge_guard"]
+        dashboard_start = self.data.pop("dashboard_start_at", None)
+        requested = dashboard_start is not None and (
+            self.value("charge_switch") == "on"
+            or started.timestamp() - dashboard_start < self.settings["feedback_timeout_seconds"]
+        )
+        if (self.data.get("owned") or requested or self.manual_request is True
+                or self.data.get("manual_request") is True
+                or self.value("vehicle_tracker") != "home" or self.value("plugged_in") != "on"
+                or not charging_window(started, guard["start"], guard["end"])):
+            return
+        self.guarded_start = started
+        self.guard_refreshed = False
+        await self.tick(started)
+
+    async def guard_charge(self, now):
+        """Stop a new unrequested session while its detection window is open."""
+        if self.guarded_start is None:
+            return False
+        guard = self.settings["unrequested_charge_guard"]
+        if (charging_window(now, guard["start"], guard["end"])
+                != charging_window(self.guarded_start, guard["start"], guard["end"])
+                or self.data.get("owned") or self.manual_request is True
+                or "manual_request" in self.data):
+            self.guarded_start = None
+            return False
+        self.decision("waiting", "stopping")
+        self.good_since = self.bad_since = None
+        if self.value("charge_switch") != "on" and not self.guard_refreshed:
+            self.guard_refreshed = True
+            await self.refresh_charge_switch()
+        if (self.guarded_start is not None and self.manual_request is not True
+                and self.value("vehicle_tracker") == "home" and self.value("plugged_in") == "on"
+                and charging_window(dt_util.now(), guard["start"], guard["end"])
+                and self.value("charge_switch") == "on"):
+            await self.command("charge_switch", "off", dt_util.now(), cleanup=True)
+        return True
 
     async def command(self, key, target, now, *, cleanup=False):
         """Return whether current states confirm the requested value."""
@@ -373,6 +439,8 @@ class Controller:
         plugged = self.value("plugged_in")
         home = self.value("vehicle_tracker") == "home"
         if plugged == "off":
+            self.guarded_start = None
+            self.data.pop("dashboard_start_at", None)
             self.start_refresh_ready = False
             self.decision("paused" if paused else "waiting", "paused" if paused else "unplugged")
             self.data.update(manual=False, owned=False, night_mode=False, observed={}, pending={})
@@ -391,6 +459,9 @@ class Controller:
             self.decision("paused" if paused else "waiting",
                           "paused" if paused else "away" if away else "telemetry")
             self.good_since = self.bad_since = None
+            return
+
+        if self.settings["enabled"] and await self.guard_charge(now):
             return
 
         if self.settings["refresh_before_start"] and not await self.prepare_start(now, night, paused):
@@ -574,7 +645,10 @@ class Controller:
         self.clear_manual_request()
         self.data["manual_request"] = enabled
         self.start_refresh_ready = False
+        if enabled and "unrequested_charge_guard" in self.settings:
+            self.data["dashboard_start_at"] = now.timestamp()
         if not enabled:
+            self.data.pop("dashboard_start_at", None)
             self.data["manual_resume_deadline"] = now.timestamp() + MANUAL_RESUME_TIMEOUT
 
     async def apply_manual_request(self, now):

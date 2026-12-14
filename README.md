@@ -80,6 +80,8 @@ Set optional `pause_entity` to an on/off helper whose on state pauses automatic 
 
 Set optional `refresh_before_start: true` when you manage vehicle polling separately. The controller refreshes the charge switch before a qualified automatic start, requires telemetry from that refresh, and waits ten minutes before retrying an unsuccessful refresh. Configure cable and home status entities that remain useful between Fleet updates.
 
+To suppress unsolicited starts during a vehicle's native charging schedule, optionally set `unrequested_charge_guard` with `start`, `end`, and `charging_entity` (a binary sensor that is on during active charging). Configure the native schedule separately on the vehicle. During the guard window, Solar Charge stops new sessions detected at home unless Solar Charge or its manual charge service requested them. It leaves existing sessions running. Detection depends on timely sensor updates, and starts from the Tesla app during the window can be treated as unsolicited.
+
 ## Fleet API usage
 
 Solar Charge uses Home Assistant entities and services. It skips writes for values already confirmed by the vehicle, backs off between attempts, and persists the current-write timer and its monthly service-call counter. It reserves the last two calls in its monthly allowance for stop and limit restoration. The counter resets on the first day of each UTC month.
