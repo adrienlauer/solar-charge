@@ -12,7 +12,7 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import Context
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -95,11 +95,6 @@ async def async_setup(hass, config):
     )
 
     async def start(_event=None):
-        guard = controller.settings.get("unrequested_charge_guard")
-        if guard:
-            async_track_state_change_event(
-                hass, [guard["charging_entity"]], controller.observe_charge_start
-            )
         async_track_time_interval(hass, controller.tick, timedelta(seconds=15))
         await controller.tick(dt_util.utcnow())
 
@@ -120,8 +115,7 @@ class Controller:
         self.data = {}
         self.running = False
         self.manual_request = None
-        self.guarded_start = None
-        self.guard_refreshed = False
+        self.guard_poll_minute = None
         self.start_refresh_ready = False
         self.good_since = None
         self.bad_since = None
@@ -175,58 +169,84 @@ class Controller:
         finally:
             self.running = False
 
-    async def observe_charge_start(self, event):
-        """React only to a confirmed transition from idle to charging."""
-        previous = event.data["old_state"]
-        current = event.data["new_state"]
-        if current is None or current.state != "on":
-            self.guarded_start = None
-            if previous and previous.state == "on":
-                self.data.pop("dashboard_start_at", None)
-            return
-        if previous is None or previous.state != "off":
-            return
+    def guard_authorized(self, now, guard):
+        if self.data.get("owned") or self.manual_request is True or "manual_request" in self.data:
+            return True
+        dashboard_start = self.data.get("dashboard_start_at")
+        if dashboard_start is not None:
+            switch = self.state("charge_switch")
+            deadline = dashboard_start + self.settings["feedback_timeout_seconds"]
+            if (now.timestamp() < deadline or switch and switch.state == "on"
+                    and switch.last_changed.timestamp() <= deadline):
+                return True
+            self.data.pop("dashboard_start_at", None)
 
-        started = dt_util.as_local(current.last_changed)
-        guard = self.settings["unrequested_charge_guard"]
-        dashboard_start = self.data.pop("dashboard_start_at", None)
-        requested = dashboard_start is not None and (
-            self.value("charge_switch") == "on"
-            or started.timestamp() - dashboard_start < self.settings["feedback_timeout_seconds"]
-        )
-        if (self.data.get("owned") or requested or self.manual_request is True
-                or self.data.get("manual_request") is True
-                or self.value("vehicle_tracker") != "home" or self.value("plugged_in") != "on"
-                or not charging_window(started, guard["start"], guard["end"])):
-            return
-        self.guarded_start = started
-        self.guard_refreshed = False
-        await self.tick(started)
+        # The independent sensor can show a session that Fleet has not seen yet.
+        states = [self.hass.states.get(guard["charging_entity"])]
+        states.append(self.state("charging_status" if "charging_status" in self.settings else "charge_switch"))
+        window = charging_window(now, guard["start"], guard["end"])
+        for state in states:
+            if state and state.state.casefold() in ("on", "charging"):
+                started = dt_util.as_local(state.last_changed)
+                if started <= now and charging_window(started, guard["start"], guard["end"]) != window:
+                    return True
+        return False
+
+    def guard_telemetry(self):
+        return self.state("charging_status" if "charging_status" in self.settings else "charge_switch")
 
     async def guard_charge(self, now):
-        """Stop a new unrequested session while its detection window is open."""
-        if self.guarded_start is None:
+        """Poll for new sessions and wait for vehicle feedback after a stop."""
+        guard = self.settings.get("unrequested_charge_guard")
+        if not guard:
             return False
-        guard = self.settings["unrequested_charge_guard"]
-        if (charging_window(now, guard["start"], guard["end"])
-                != charging_window(self.guarded_start, guard["start"], guard["end"])
-                or self.data.get("owned") or self.manual_request is True
-                or "manual_request" in self.data):
-            self.guarded_start = None
+        stop_sent = self.data.get("guard_stop_sent")
+        window = charging_window(now, guard["start"], guard["end"])
+        if self.manual_request is True or self.data.get("manual_request") is True:
+            self.data.pop("guard_stop_sent", None)
             return False
-        self.decision("waiting", "stopping")
-        self.good_since = self.bad_since = None
-        if self.value("charge_switch") != "on" and not self.guard_refreshed:
-            self.guard_refreshed = True
-            await self.refresh_charge_switch()
-        if (self.guarded_start is not None and self.manual_request is not True
-                and self.value("vehicle_tracker") == "home" and self.value("plugged_in") == "on"
-                and charging_window(dt_util.now(), guard["start"], guard["end"])
-                and self.value("charge_switch") == "on"):
-            await self.command("charge_switch", "off", dt_util.now(), cleanup=True)
-        return True
+        if stop_sent is None and (not window or self.guard_authorized(now, guard)):
+            return False
 
-    async def command(self, key, target, now, *, cleanup=False):
+        status = self.guard_telemetry()
+        feedback = status if "charging_status" in self.settings else self.hass.states.get(guard["charging_entity"])
+        if (stop_sent is not None and feedback and feedback.last_reported.timestamp() > stop_sent
+                and feedback.state.casefold() in ("off", "stopped", "complete", "disconnected", "no_power")
+                and self.value("charge_switch") == "off"):
+            self.data.pop("guard_stop_sent")
+            self.data["pending"].pop("charge_switch", None)
+            self.data.update(manual=False, observed={})
+            self.observe({"charge_switch": "off", "charge_current": self.number("charge_current"),
+                          "charge_limit": self.number("charge_limit")}, now)
+            self.start_refresh_ready = False
+            self.decision("waiting", "surplus")
+            return True
+
+        # Bound extra reads after the window. Later normal updates can still confirm the stop.
+        minute = int(now.timestamp() // 60)
+        followup = stop_sent is not None and now.timestamp() - stop_sent < self.settings["feedback_timeout_seconds"]
+        if self.guard_poll_minute != minute and (window or followup):
+            self.guard_poll_minute = minute
+            await self.refresh_charge_switch()
+
+        if stop_sent is not None:
+            self.decision("waiting", "stopping")
+            self.good_since = self.bad_since = None
+        status = self.guard_telemetry()
+        current_time = dt_util.now()
+        if (window and charging_window(current_time, guard["start"], guard["end"]) == window
+                and self.value("vehicle_tracker") == "home" and self.value("plugged_in") == "on"
+                and not self.guard_authorized(current_time, guard)
+                and status and status.state.casefold() in ("on", "charging")
+                and int(status.last_reported.timestamp() // 60) == minute
+                and self.value("charge_switch") == "on"):
+            self.good_since = self.bad_since = None
+            self.decision("waiting", "stopping")
+            await self.command("charge_switch", "off", current_time, cleanup=True, guard_stop=True)
+            return True
+        return stop_sent is not None
+
+    async def command(self, key, target, now, *, cleanup=False, guard_stop=False):
         """Return whether current states confirm the requested value."""
         entity = self.settings[key]
         if self.value(key) in (None, "unknown", "unavailable"):
@@ -260,6 +280,8 @@ class Controller:
         if key == "charge_switch":
             self.data["last_switch_target"] = target
         self.data["pending"][key] = [target, now.timestamp()]
+        if guard_stop:
+            self.data["guard_stop_sent"] = now.timestamp()
         self.record(now, key, target)
         await self.store.async_save(self.data)
         domain, service, payload = "number", "set_value", {"value": target}
@@ -439,7 +461,7 @@ class Controller:
         plugged = self.value("plugged_in")
         home = self.value("vehicle_tracker") == "home"
         if plugged == "off":
-            self.guarded_start = None
+            self.data.pop("guard_stop_sent", None)
             self.data.pop("dashboard_start_at", None)
             self.start_refresh_ready = False
             self.decision("paused" if paused else "waiting", "paused" if paused else "unplugged")
@@ -450,6 +472,7 @@ class Controller:
                 await self.restore_limit(now)
             return
         if self.data.get("manual_request") is False:
+            self.data.pop("guard_stop_sent", None)
             await self.resume_automatic(now, home)
             return
         if not home or plugged != "on":
