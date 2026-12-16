@@ -54,6 +54,7 @@ CONFIG_SCHEMA = vol.Schema(
                 vol.Optional("pause_entity"): cv.entity_id,
                 vol.Optional("charging_status"): cv.entity_id,
                 vol.Optional("refresh_before_start", default=False): cv.boolean,
+                vol.Optional("refresh_vehicle_context", default=False): cv.boolean,
                 vol.Required("grid_start"): cv.time,
                 vol.Required("grid_end"): cv.time,
                 vol.Optional("export_positive", default=True): cv.boolean,
@@ -116,6 +117,7 @@ class Controller:
         self.running = False
         self.manual_request = None
         self.guard_poll_minute = None
+        self.last_manual_refresh = None
         self.start_refresh_ready = False
         self.good_since = None
         self.bad_since = None
@@ -186,7 +188,9 @@ class Controller:
         states.append(self.state("charging_status" if "charging_status" in self.settings else "charge_switch"))
         window = charging_window(now, guard["start"], guard["end"])
         for state in states:
-            if state and state.state.casefold() in ("on", "charging"):
+            if (state and state.state.casefold() in ("on", "charging")
+                    and (not self.settings["refresh_vehicle_context"]
+                         or now - state.last_reported <= timedelta(minutes=2))):
                 started = dt_util.as_local(state.last_changed)
                 if started <= now and charging_window(started, guard["start"], guard["end"]) != window:
                     return True
@@ -194,6 +198,14 @@ class Controller:
 
     def guard_telemetry(self):
         return self.state("charging_status" if "charging_status" in self.settings else "charge_switch")
+
+    def vehicle_context_fresh(self, now):
+        for key in ("plugged_in", "vehicle_tracker"):
+            state = self.state(key)
+            if (not state or state.state in ("unknown", "unavailable")
+                    or now - state.last_reported > timedelta(minutes=2)):
+                return False
+        return True
 
     async def guard_charge(self, now):
         """Poll for new sessions and wait for vehicle feedback after a stop."""
@@ -225,7 +237,9 @@ class Controller:
         # Bound extra reads after the window. Later normal updates can still confirm the stop.
         minute = int(now.timestamp() // 60)
         followup = stop_sent is not None and now.timestamp() - stop_sent < self.settings["feedback_timeout_seconds"]
-        if self.guard_poll_minute != minute and (window or followup):
+        context_missing = self.settings["refresh_vehicle_context"] and not self.vehicle_context_fresh(now)
+        connected_at_home = self.value("vehicle_tracker") == "home" and self.value("plugged_in") == "on"
+        if self.guard_poll_minute != minute and (followup or window and (connected_at_home or context_missing)):
             self.guard_poll_minute = minute
             await self.refresh_charge_switch()
 
@@ -236,6 +250,7 @@ class Controller:
         current_time = dt_util.now()
         if (window and charging_window(current_time, guard["start"], guard["end"]) == window
                 and self.value("vehicle_tracker") == "home" and self.value("plugged_in") == "on"
+                and (not self.settings["refresh_vehicle_context"] or self.vehicle_context_fresh(current_time))
                 and not self.guard_authorized(current_time, guard)
                 and status and status.state.casefold() in ("on", "charging")
                 and int(status.last_reported.timestamp() // 60) == minute
@@ -458,9 +473,24 @@ class Controller:
             "pause_entity" in self.settings and self.value("pause_entity") != "off"
         )
         self.decision("waiting", "waiting")
+        refresh_context = self.settings["refresh_vehicle_context"]
+        if refresh_context:
+            if self.settings["enabled"] and await self.guard_charge(now):
+                return
+            if self.data.get("manual_request") is True:
+                minute = int(timestamp // 60)
+                if self.last_manual_refresh != minute:
+                    self.last_manual_refresh = minute
+                    await self.refresh_charge_switch()
+                if not self.vehicle_context_fresh(dt_util.now()):
+                    self.decision("manual", "refreshing")
+                    return
+            elif self.settings["refresh_before_start"] and not await self.prepare_start(now, night, paused):
+                return
+
         plugged = self.value("plugged_in")
         home = self.value("vehicle_tracker") == "home"
-        if plugged == "off":
+        if plugged == "off" and (not refresh_context or self.vehicle_context_fresh(dt_util.now())):
             self.data.pop("guard_stop_sent", None)
             self.data.pop("dashboard_start_at", None)
             self.start_refresh_ready = False
@@ -473,22 +503,25 @@ class Controller:
             return
         if self.data.get("manual_request") is False:
             self.data.pop("guard_stop_sent", None)
-            await self.resume_automatic(now, home)
+            await self.resume_automatic(now, home and (not refresh_context or self.vehicle_context_fresh(dt_util.now())))
             return
-        if not home or plugged != "on":
+        if (not home or plugged != "on" or refresh_context
+                and not self.data.get("owned") and not self.vehicle_context_fresh(dt_util.now())):
             self.start_refresh_ready = False
             location = self.value("vehicle_tracker")
             away = location not in (None, "unknown", "unavailable", "home")
             self.decision("paused" if paused else "waiting",
                           "paused" if paused else "away" if away else "telemetry")
-            self.good_since = self.bad_since = None
+            if not refresh_context:
+                self.good_since = None
+            self.bad_since = None
             return
 
-        if self.settings["enabled"] and await self.guard_charge(now):
-            return
-
-        if self.settings["refresh_before_start"] and not await self.prepare_start(now, night, paused):
-            return
+        if not refresh_context:
+            if self.settings["enabled"] and await self.guard_charge(now):
+                return
+            if self.settings["refresh_before_start"] and not await self.prepare_start(now, night, paused):
+                return
 
         switch = self.value("charge_switch")
         amps = self.number("charge_current")
@@ -628,18 +661,27 @@ class Controller:
                 return False
 
         previous = self.data.get("last_start_refresh", 0)
+        refresh_context = self.settings["refresh_vehicle_context"]
         if self.start_refresh_ready and timestamp - previous < START_REFRESH_RETRY:
-            return True
+            if not refresh_context or self.vehicle_context_fresh(now):
+                return True
+            previous = 0
         self.decision("waiting", "refreshing")
         if timestamp - previous < START_REFRESH_RETRY:
             return False
         self.data["last_start_refresh"] = timestamp
         await self.store.async_save(self.data)
+        self.start_refresh_ready = False
         if not await self.refresh_charge_switch():
             return False
         state = self.state("charge_switch")
         self.start_refresh_ready = bool(
             state and state.state in ("on", "off") and state.last_reported >= now
+            and (not refresh_context or all(
+                (context := self.state(key)) and context.last_reported >= now
+                and context.state not in ("unknown", "unavailable")
+                for key in ("plugged_in", "vehicle_tracker")
+            ))
         )
         return self.start_refresh_ready
 
@@ -691,6 +733,10 @@ class Controller:
             return
 
         self.decision("manual", "resuming", self.iso_time(deadline))
+        if (self.settings["refresh_vehicle_context"] and not self.data.get("manual_resume_refreshed")):
+            self.data["manual_resume_refreshed"] = True
+            await self.refresh_charge_switch()
+            home = self.value("vehicle_tracker") == "home" and self.vehicle_context_fresh(dt_util.now())
         switch = self.value("charge_switch")
         if switch in ("on", "off"):
             self.observe({"charge_switch": switch}, now)
