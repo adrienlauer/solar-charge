@@ -12,7 +12,7 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import Context
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -20,6 +20,7 @@ from .policy import charging_window, solar_current
 
 DOMAIN = "solar_charge"
 MANUAL_RESUME_TIMEOUT = 120
+MANUAL_FEEDBACK_DELAY = 10
 START_REFRESH_RETRY = 600
 MONTHS = (
     "january", "february", "march", "april", "may", "june",
@@ -327,7 +328,13 @@ class Controller:
             domain, service, {"entity_id": entity, **payload},
             blocking=True, context=Context(),
         )
+        if key == "charge_switch" and "manual_request" in self.data:
+            # Switch feedback can precede the vehicle's power and charging status.
+            async_call_later(self.hass, MANUAL_FEEDBACK_DELAY, self.refresh_manual_feedback)
         return False
+
+    async def refresh_manual_feedback(self, _now):
+        await self.refresh_charge_switch()
 
     def observe(self, snapshot, now):
         """Detect external changes with time for command feedback to arrive."""

@@ -67,7 +67,7 @@ All entity IDs and both window times are required. The other keys show the defau
 
 Plug in at home and leave your usual Tesla charge limit set. Watch the grid and vehicle sensors through a sunny period to confirm the readings and tune the thresholds. For a full battery the next day, add an event to the configured calendar. Use a dedicated calendar if only certain events require the car.
 
-Vehicle commands depend on Home Assistant receiving Tesla state updates and on the vehicle accepting commands. An unavailable or stale grid reading triggers a stop request for a managed solar session when vehicle controls are available. Solar Charge issues no explicit wake calls. When you request a return to automatic charging and the stop is unconfirmed, it refreshes the charge switch once per attempt. After two minutes, the controller keeps automatic charging suspended and exposes a retry state. To disable it while a session is active, stop the car first, then set `enabled: false` and restart Home Assistant.
+Vehicle commands depend on Home Assistant receiving Tesla state updates and on the vehicle accepting commands. An unavailable or stale grid reading triggers a stop request for a managed solar session when vehicle controls are available. Solar Charge issues no explicit wake calls. Ten seconds after sending a manual start or stop command, Solar Charge requests one additional vehicle update so charging status and power can catch up with the switch. After two minutes, the controller keeps automatic charging suspended and exposes a retry state. To disable it while a session is active, stop the car first, then set `enabled: false` and restart Home Assistant.
 
 ## Home Assistant dashboards
 
