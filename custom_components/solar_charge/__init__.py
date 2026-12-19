@@ -130,7 +130,7 @@ class Controller:
         self.running = False
         self.manual_request = None
         self.guard_poll_minute = None
-        self.reserve_poll_minute = None
+        self.grid_poll_minute = None
         self.feedback_poll_at = None
         self.last_manual_refresh = None
         self.start_refresh_ready = False
@@ -147,6 +147,10 @@ class Controller:
         self.data = await self.store.async_load() or {}
         self.data.setdefault("observed", {})
         self.data.setdefault("pending", {})
+        # Discard obsolete temporary-limit bookkeeping from earlier versions.
+        self.data["pending"].pop("charge_limit", None)
+        self.data.pop("original_limit", None)
+        self.data.pop("night_limit", None)
 
     def state(self, key):
         return self.hass.states.get(self.settings[key])
@@ -278,6 +282,8 @@ class Controller:
 
     async def command(self, key, target, now, *, cleanup=False, guard_stop=False):
         """Return whether current states confirm the requested value."""
+        if key not in ("charge_switch", "charge_current"):
+            raise ValueError(f"Unsupported charging command: {key}")
         entity = self.settings[key]
         if self.value(key) in (None, "unknown", "unavailable"):
             return False
@@ -382,11 +388,15 @@ class Controller:
             "scheduled": None if events is None else bool(events),
             "event": events[0].get("summary") if events else None,
         }
-        self.update_reserve_request()
+        self.update_grid_request()
         return window is not None and reason in ("event", "reserve")
 
-    def update_reserve_request(self):
+    def update_grid_request(self):
         """Keep a started reserve active through the hysteresis band."""
+        requested = 100 if self.plan["kind"] == "event" else self.plan["reserve_percent"]
+        limit = self.number("charge_limit")
+        if requested is not None:
+            self.plan["target_percent"] = min(requested, int(limit)) if limit is not None else requested
         if self.plan["kind"] != "reserve":
             return
         battery = self.number("battery_level")
@@ -395,17 +405,16 @@ class Controller:
             active or battery <= self.plan["threshold_percent"]
         )
 
-    async def monitor_reserve(self, now):
-        """Limit overshoot when the vehicle cannot enforce a low target itself."""
-        if not self.data.get("night_mode") or self.plan["kind"] != "reserve":
+    async def monitor_grid_charge(self, now):
+        """Check progress every minute near the target, using normal polling earlier."""
+        if not self.data.get("owned"):
             return
-        target = self.plan["target_percent"]
-        limit = self.state("charge_limit")
-        if not limit or target >= limit.attributes.get("min", 0):
+        battery = self.number("battery_level")
+        if battery is not None and self.plan["target_percent"] - battery > 5:
             return
         minute = int(now.timestamp() // 60)
-        if self.reserve_poll_minute != minute:
-            self.reserve_poll_minute = minute
+        if self.grid_poll_minute != minute:
+            self.grid_poll_minute = minute
             await self.refresh_charge_switch()
 
 
@@ -439,15 +448,6 @@ class Controller:
             return False
         self.data.update(owned=False, restart_after=now.timestamp() + self.settings["restart_delay_seconds"])
         self.good_since = self.bad_since = None
-        return True
-
-    async def restore_limit(self, now):
-        original = self.data.get("original_limit")
-        if original is None:
-            return True
-        if not await self.command("charge_limit", original, now, cleanup=True):
-            return False
-        del self.data["original_limit"]
         return True
 
     def decision(self, mode, reason, action_at=None, target=None):
@@ -530,7 +530,7 @@ class Controller:
                         self.feedback_poll_at = sent
                         await self.refresh_charge_switch()
                 elif night:
-                    await self.monitor_reserve(now)
+                    await self.monitor_grid_charge(now)
             await self.control(now, night)
             if self.data.get("last_mode") != self.mode:
                 self.record(now, "mode", self.mode)
@@ -576,8 +576,6 @@ class Controller:
             self.data.update(manual=False, owned=False, night_mode=False, observed={}, pending={})
             self.clear_manual_request()
             self.good_since = self.bad_since = None
-            if home:
-                await self.restore_limit(now)
             return
         if self.data.get("manual_request") is False:
             self.data.pop("guard_stop_sent", None)
@@ -610,7 +608,7 @@ class Controller:
             self.decision("waiting", "telemetry")
             await self.stop(now)
             return
-        self.update_reserve_request()
+        self.update_grid_request()
         if night and self.plan["kind"] == "reserve" and self.start_refresh_ready:
             self.data["reserve_checked"] = self.plan["start"]
         night = night and self.plan["scheduled"]
@@ -623,8 +621,6 @@ class Controller:
         first_observation = not self.data["observed"]
         changed = self.observe(snapshot, now)
         if changed or (first_observation and switch == "on" and not self.data.get("owned")):
-            if limit != self.data.get("night_limit", 100) and "charge_limit" not in self.data["pending"]:
-                self.data.pop("original_limit", None)
             self.data.update(manual=True, owned=False, night_mode=False)
         if "manual_request" in self.data:
             await self.apply_manual_request(now)
@@ -635,8 +631,6 @@ class Controller:
                 self.decision("manual", "manual")
                 return
             self.data["manual"] = False
-            if not await self.restore_limit(now):
-                return
 
         pending_switch = self.data["pending"].get("charge_switch")
         if pending_switch and pending_switch[0] == "off":
@@ -646,31 +640,18 @@ class Controller:
         if paused:
             self.decision("paused", "paused")
             self.good_since = self.bad_since = None
-            if await self.stop(now) and await self.restore_limit(now):
+            if await self.stop(now):
                 self.data["night_mode"] = False
             return
-        if (self.data.get("night_mode") or "original_limit" in self.data) and (
-            not night or battery >= target_percent
-        ):
+        if self.data.get("night_mode") and (not night or battery >= target_percent):
             self.decision("waiting", "top_up_finished")
-            if await self.stop(now) and await self.restore_limit(now):
+            if await self.stop(now):
                 self.data["night_mode"] = False
             return
         if night and battery < target_percent:
             self.decision("grid", "top_up", target=self.settings["grid_amps"])
-            minimum = self.state("charge_limit").attributes.get("min", 0)
-            vehicle_limit = max(minimum, target_percent)
-            if (target_percent < minimum
-                    and now - self.state("battery_level").last_reported > timedelta(minutes=3)):
-                self.decision("waiting", "telemetry")
-                await self.stop(now)
-                return
-            self.data.update(night_mode=True, night_start=self.plan["start"], night_limit=vehicle_limit)
+            self.data.update(night_mode=True, night_start=self.plan["start"])
             self.good_since = self.bad_since = None
-            if limit != vehicle_limit:
-                self.data.setdefault("original_limit", limit)
-                await self.command("charge_limit", vehicle_limit, now)
-                return
             if self.data.get("owned") and switch == "on":
                 await self.set_current(self.settings["grid_amps"], now)
                 return
@@ -836,8 +817,6 @@ class Controller:
             self.observe({"charge_switch": switch}, now)
         pending = self.data["pending"].get("charge_switch")
         if switch == "off" and (not pending or pending[0] == "off"):
-            if home and not await self.restore_limit(now):
-                return
             self.data.update(manual=False, restart_after=now.timestamp())
             self.clear_manual_request()
             self.decision("waiting", "surplus")
