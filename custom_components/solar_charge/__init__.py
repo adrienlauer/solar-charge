@@ -21,6 +21,10 @@ from .policy import charging_window, solar_current
 DOMAIN = "solar_charge"
 MANUAL_RESUME_TIMEOUT = 120
 START_REFRESH_RETRY = 600
+MONTHS = (
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+)
 _LOGGER = logging.getLogger(__name__)
 
 ENTITIES = (
@@ -50,6 +54,15 @@ CONFIG_SCHEMA = vol.Schema(
                     vol.Required("charging_entity"): cv.entity_id,
                     vol.Required("start"): cv.time,
                     vol.Required("end"): cv.time,
+                }),
+                vol.Optional("seasonal_reserve"): vol.Schema({
+                    vol.Optional("enabled", default=True): cv.boolean,
+                    vol.Optional("hysteresis_percent", default=5): vol.All(int, vol.Range(min=0, max=99)),
+                    vol.Required("monthly_targets"): vol.Schema({
+                        vol.Required(month): vol.All(int, vol.Range(min=1, max=100))
+                        for month in MONTHS
+                    }),
+                    vol.Optional("tariff_color"): cv.entity_id,
                 }),
                 vol.Optional("pause_entity"): cv.entity_id,
                 vol.Optional("charging_status"): cv.entity_id,
@@ -117,6 +130,8 @@ class Controller:
         self.running = False
         self.manual_request = None
         self.guard_poll_minute = None
+        self.reserve_poll_minute = None
+        self.feedback_poll_at = None
         self.last_manual_refresh = None
         self.start_refresh_ready = False
         self.good_since = None
@@ -334,16 +349,65 @@ class Controller:
             evening if start_time < end_time else event_day, end_time, tzinfo=now.tzinfo
         )
         events = await self.calendar_events(now, event_day)
+        reserve = self.settings.get("seasonal_reserve")
+        target = None
+        color = None
+        threshold = None
+        reason = "none"
+        if reserve and reserve["enabled"]:
+            target = reserve["monthly_targets"][MONTHS[evening.month - 1]]
+            threshold = max(0, target - reserve["hysteresis_percent"])
+            reason = "reserve"
+            if "tariff_color" in reserve:
+                tariff = self.hass.states.get(reserve["tariff_color"])
+                color = tariff.state.casefold() if tariff else None
+                if color in ("rouge", "red"):
+                    reason = "red"
+                elif color not in ("bleu", "blue", "blanc", "white"):
+                    reason = "tariff_unknown"
+        if events is None:
+            reason = "calendar_unknown"
+        elif events:
+            reason = "event"
         self.plan = {
             "event_date": event_day.isoformat(),
             "start": window_start.isoformat(),
             "end": window_end.isoformat(),
             "current": self.settings["grid_amps"],
-            "target_percent": 100,
-            "scheduled": bool(events) if events is not None else None,
+            "reserve_percent": target,
+            "threshold_percent": threshold,
+            "tariff_color": color,
+            "kind": reason,
+            "target_percent": 100 if events else target,
+            "scheduled": None if events is None else bool(events),
             "event": events[0].get("summary") if events else None,
         }
-        return window is not None and self.plan["scheduled"]
+        self.update_reserve_request()
+        return window is not None and reason in ("event", "reserve")
+
+    def update_reserve_request(self):
+        """Keep a started reserve active through the hysteresis band."""
+        if self.plan["kind"] != "reserve":
+            return
+        battery = self.number("battery_level")
+        active = self.data.get("night_mode") and self.data.get("night_start") == self.plan["start"]
+        self.plan["scheduled"] = battery is not None and battery < self.plan["target_percent"] and (
+            active or battery <= self.plan["threshold_percent"]
+        )
+
+    async def monitor_reserve(self, now):
+        """Limit overshoot when the vehicle cannot enforce a low target itself."""
+        if not self.data.get("night_mode") or self.plan["kind"] != "reserve":
+            return
+        target = self.plan["target_percent"]
+        limit = self.state("charge_limit")
+        if not limit or target >= limit.attributes.get("min", 0):
+            return
+        minute = int(now.timestamp() // 60)
+        if self.reserve_poll_minute != minute:
+            self.reserve_poll_minute = minute
+            await self.refresh_charge_switch()
+
 
     async def calendar_events(self, now, event_day):
         if self.calendar_cache:
@@ -458,6 +522,15 @@ class Controller:
             if self.manual_request is not None:
                 self.accept_manual_request(now)
             night = await self.update_plan(now)
+            if self.data.get("night_mode") and self.settings["refresh_before_start"]:
+                pending = self.data["pending"]
+                if pending:
+                    sent = max(item[1] for item in pending.values())
+                    if sent != self.feedback_poll_at and now.timestamp() - sent >= 10:
+                        self.feedback_poll_at = sent
+                        await self.refresh_charge_switch()
+                elif night:
+                    await self.monitor_reserve(now)
             await self.control(now, night)
             if self.data.get("last_mode") != self.mode:
                 self.record(now, "mode", self.mode)
@@ -474,6 +547,11 @@ class Controller:
         )
         self.decision("waiting", "waiting")
         refresh_context = self.settings["refresh_vehicle_context"]
+        if (night and self.plan["kind"] == "reserve" and not self.plan["scheduled"]
+                and not self.data.get("night_mode")):
+            # Recheck the battery at the start of the window, even if the cached level is high.
+            if self.data.get("reserve_checked") == self.plan["start"]:
+                night = False
         if refresh_context:
             if self.settings["enabled"] and await self.guard_charge(now):
                 return
@@ -532,11 +610,20 @@ class Controller:
             self.decision("waiting", "telemetry")
             await self.stop(now)
             return
+        self.update_reserve_request()
+        if night and self.plan["kind"] == "reserve" and self.start_refresh_ready:
+            self.data["reserve_checked"] = self.plan["start"]
+        night = night and self.plan["scheduled"]
+        target_percent = self.plan["target_percent"]
+        # At the native limit Tesla stops without a switch command from us.
+        if (self.data.get("night_mode") and self.data.get("owned") and switch == "off"
+                and battery >= limit and "charge_switch" not in self.data["pending"]):
+            self.data["observed"]["charge_switch"] = "off"
         snapshot = {"charge_switch": switch, "charge_current": amps, "charge_limit": limit}
         first_observation = not self.data["observed"]
         changed = self.observe(snapshot, now)
         if changed or (first_observation and switch == "on" and not self.data.get("owned")):
-            if limit != 100 and "charge_limit" not in self.data["pending"]:
+            if limit != self.data.get("night_limit", 100) and "charge_limit" not in self.data["pending"]:
                 self.data.pop("original_limit", None)
             self.data.update(manual=True, owned=False, night_mode=False)
         if "manual_request" in self.data:
@@ -563,19 +650,26 @@ class Controller:
                 self.data["night_mode"] = False
             return
         if (self.data.get("night_mode") or "original_limit" in self.data) and (
-            not night or battery >= 100
+            not night or battery >= target_percent
         ):
             self.decision("waiting", "top_up_finished")
             if await self.stop(now) and await self.restore_limit(now):
                 self.data["night_mode"] = False
             return
-        if night and battery < 100:
+        if night and battery < target_percent:
             self.decision("grid", "top_up", target=self.settings["grid_amps"])
-            self.data["night_mode"] = True
+            minimum = self.state("charge_limit").attributes.get("min", 0)
+            vehicle_limit = max(minimum, target_percent)
+            if (target_percent < minimum
+                    and now - self.state("battery_level").last_reported > timedelta(minutes=3)):
+                self.decision("waiting", "telemetry")
+                await self.stop(now)
+                return
+            self.data.update(night_mode=True, night_start=self.plan["start"], night_limit=vehicle_limit)
             self.good_since = self.bad_since = None
-            if limit != 100:
+            if limit != vehicle_limit:
                 self.data.setdefault("original_limit", limit)
-                await self.command("charge_limit", 100, now)
+                await self.command("charge_limit", vehicle_limit, now)
                 return
             if self.data.get("owned") and switch == "on":
                 await self.set_current(self.settings["grid_amps"], now)
